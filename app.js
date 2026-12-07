@@ -1,6 +1,7 @@
 // Library Management System
 const express = require("express");
 const { Pool } = require("pg");
+const crypto = require("crypto");
 
 const app = express();
 app.use(express.urlencoded({ extended: true }));
@@ -8,11 +9,48 @@ app.use(express.static("public"));
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 
+const BORROW_FEE = 500; // RWF
+
+// ---------- MoMo ----------
+
+async function momoToken() {
+  const auth = Buffer.from(process.env.MOMO_COLLECTION_API_USER + ":" + process.env.MOMO_COLLECTION_API_KEY).toString("base64");
+  const r = await fetch(process.env.MOMO_BASE_URL + "/collection/token/", {
+    method: "POST",
+    headers: { Authorization: "Basic " + auth, "Ocp-Apim-Subscription-Key": process.env.MOMO_COLLECTION_SUBSCRIPTION_KEY },
+  });
+  const data = await r.json();
+  return data.access_token;
+}
+
+async function requestPayment(phone, amount, note) {
+  const token = await momoToken();
+  let number = phone.replace(/\s/g, "");
+  if (number.startsWith("0")) number = "250" + number.substring(1);
+  const r = await fetch(process.env.MOMO_BASE_URL + "/collection/v1_0/requesttopay", {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + token,
+      "X-Reference-Id": crypto.randomUUID(),
+      "X-Target-Environment": process.env.MOMO_TARGET_ENVIRONMENT,
+      "Ocp-Apim-Subscription-Key": process.env.MOMO_COLLECTION_SUBSCRIPTION_KEY,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      amount: String(amount), currency: "RWF", externalId: "lms-" + Date.now(),
+      payer: { partyIdType: "MSISDN", partyId: number }, payerMessage: note, payeeNote: note,
+    }),
+  });
+  return r.status == 202; // payment sent
+}
+
 async function setup() {
   await pool.query(`CREATE TABLE IF NOT EXISTS books (
     id SERIAL PRIMARY KEY, title TEXT, author TEXT, category TEXT, available BOOLEAN DEFAULT TRUE)`);
   await pool.query(`CREATE TABLE IF NOT EXISTS members (
     id SERIAL PRIMARY KEY, name TEXT, email TEXT, phone TEXT)`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS payments (
+    id SERIAL PRIMARY KEY, borrowing_id INT, amount INT, phone TEXT, paid_at TIMESTAMP DEFAULT NOW())`);
   await pool.query(`CREATE TABLE IF NOT EXISTS borrowings (
     id SERIAL PRIMARY KEY, book_id INT, member_id INT,
     borrowed_at TIMESTAMP DEFAULT NOW(), due_at TIMESTAMP DEFAULT NOW() + INTERVAL '14 days',
@@ -158,7 +196,8 @@ app.get("/book/:id", async (req, res) => {
   const b = (await pool.query("SELECT * FROM books WHERE id = $1", [req.params.id])).rows[0];
   if (!b) return res.redirect("/books");
   const members = await pool.query("SELECT * FROM members ORDER BY name");
-  const msg = req.query.ok ? `<div class="alert">Book borrowed successfully!</div>` : "";
+  const msg = req.query.ok ? `<div class="alert">Book borrowed and paid! ${BORROW_FEE} RWF received.</div>`
+    : req.query.fail ? `<div class="alert error">Payment failed, try again.</div>` : "";
   // only allow borrowing when the book is available
   res.send(layout(b.title, "books", `${msg}
     <section class="panel book">
@@ -167,24 +206,30 @@ app.get("/book/:id", async (req, res) => {
         <label>Member<select name="member_id" ${b.available ? "" : "disabled"}>
           ${members.rows.map((m) => `<option value="${m.id}">${m.name}</option>`).join("")}
         </select></label>
-        <button class="btn" ${b.available ? "" : "disabled"}>Borrow</button>
+        <button class="btn" ${b.available ? "" : "disabled"}>Borrow (${BORROW_FEE} RWF)</button>
       </form>
+      <p class="muted fee">Paid with MoMo by the member</p>
     </section>`));
 });
 
 app.post("/book/:id/borrow", async (req, res) => {
+  const member = (await pool.query("SELECT * FROM members WHERE id = $1", [req.body.member_id])).rows[0];
+  const book = (await pool.query("SELECT * FROM books WHERE id = $1", [req.params.id])).rows[0];
+  const paid = await requestPayment(member.phone, BORROW_FEE, "Library: " + book.title);
+  if (!paid) return res.redirect(`/book/${req.params.id}?fail=1`);
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    await client.query("INSERT INTO borrowings (book_id, member_id) VALUES ($1, $2)", [req.params.id, req.body.member_id]);
+    const b = await client.query("INSERT INTO borrowings (book_id, member_id) VALUES ($1, $2) RETURNING id", [req.params.id, req.body.member_id]);
     await client.query("UPDATE books SET available = FALSE WHERE id = $1", [req.params.id]);
+    await client.query("INSERT INTO payments (borrowing_id, amount, phone) VALUES ($1, $2, $3)", [b.rows[0].id, BORROW_FEE, member.phone]);
+    await client.query("COMMIT");
     res.redirect(`/book/${req.params.id}?ok=1`);
   } catch (e) {
     console.log(e);
+    await client.query("ROLLBACK");
     res.send("Error");
   } finally {
-    // clean up the transaction
-    await client.query("ROLLBACK");
     client.release();
   }
 });
